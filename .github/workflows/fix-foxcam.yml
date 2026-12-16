@@ -170,9 +170,9 @@ jobs:
 
           "$BUILD_TOOLS/apksigner" sign \
             --ks out/release.jks \
-            --ks-key-pass pass:android \
+            --key-pass pass:android \
             --ks-pass pass:android \
-            --ks-alias foxcam \
+            --ks-key-alias foxcam \
             --out "out/$OUT_NAME" \
             out/aligned.apk
 
