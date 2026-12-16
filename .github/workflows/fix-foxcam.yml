@@ -45,66 +45,68 @@ jobs:
       - name: Patch Smali & Manifest (Remove PayGateActivity & Guard)
         run: |
           python3 - << 'EOF'
+          import glob
           import os
           import re
 
           dec_dir = "decoded_apk"
 
+          def replace_method(text, sig, body):
+              pattern = r'(\.method ' + re.escape(sig) + r'\r?\n).*?(\.end method)'
+              updated, count = re.subn(pattern, r'\1' + body + r'\n\2', text, flags=re.S)
+              assert count == 1, f"Expected 1 match for {sig}, got {count}"
+              return updated
+
           # 1. Clean MainActivity.smali
-          main_path = os.path.join(dec_dir, "smali/com/xiaomi/vlive/MainActivity.smali")
+          main_matches = glob.glob(os.path.join(dec_dir, "smali*/com/xiaomi/vlive/MainActivity.smali"))
+          assert len(main_matches) == 1, f"Expected 1 MainActivity.smali, got {main_matches}"
+          main_path = main_matches[0]
           with open(main_path, "r", encoding="utf-8") as f:
               src = f.read()
 
           # Remove Guard.onTouch interception in dispatchTouchEvent
-          src_new = re.sub(
-              r'(\.method public dispatchTouchEvent\(Landroid/view/MotionEvent;\)Z\n    \.locals \d+\n\n).*?(    invoke-super \{p0, p1\}, Lg/i;->dispatchTouchEvent\(Landroid/view/MotionEvent;\)Z)',
-              r'\1\2',
+          src = replace_method(
               src,
-              flags=re.S,
+              "public dispatchTouchEvent(Landroid/view/MotionEvent;)Z",
+              "    .locals 1\n\n"
+              "    invoke-super {p0, p1}, Lg/i;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z\n\n"
+              "    move-result v0\n\n"
+              "    return v0",
           )
-          assert src_new != src, "Failed to patch dispatchTouchEvent in MainActivity.smali"
-          src = src_new
-
-          # Remove Guard.attach & PayGateActivity.schedule in onCreate
-          oncreate_hook = (
-              '    const-string v0, "FOXCAM"\n\n'
-              '    const-string v1, "$35"\n\n'
-              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/Guard;->attach(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
-              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/PayGateActivity;->schedule(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
-          )
-          assert oncreate_hook in src, "Failed to find onCreate hook in MainActivity.smali"
-          src = src.replace(oncreate_hook, "")
 
           # Remove Guard.attach & PayGateActivity.schedule in onWindowFocusChanged
-          focus_hook = (
-              '    if-eqz p1, :cond_0\n\n'
-              '    const-string v0, "FOXCAM"\n\n'
-              '    const-string v1, "$35"\n\n'
-              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/Guard;->attach(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
-              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/PayGateActivity;->schedule(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
-              '    :cond_0\n'
+          src = replace_method(
+              src,
+              "public onWindowFocusChanged(Z)V",
+              "    .locals 0\n\n"
+              "    invoke-super {p0, p1}, Lg/i;->onWindowFocusChanged(Z)V\n\n"
+              "    return-void",
           )
-          assert focus_hook in src, "Failed to find onWindowFocusChanged hook in MainActivity.smali"
-          src = src.replace(focus_hook, "")
+
+          # Remove Guard.attach & PayGateActivity.schedule in onCreate (and any remaining occurrences)
+          attach_pattern = (
+              r'[ \t]*const-string [vp]\d+, "FOXCAM"\s+'
+              r'const-string [vp]\d+, "\$35"\s+'
+              r'invoke-static \{p0, [vp]\d+, [vp]\d+\}, Lcom/flamfye/pay/Guard;->attach\(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;\)V\s+'
+              r'invoke-static \{p0, [vp]\d+, [vp]\d+\}, Lcom/flamfye/pay/PayGateActivity;->schedule\(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;\)V\s*'
+          )
+          src, attach_count = re.subn(attach_pattern, "\n", src)
+          assert attach_count >= 1, "Failed to find Guard.attach / PayGateActivity.schedule hook in MainActivity.smali"
 
           # Remove Guard.arm in startActivityForResult
-          arm_hook = '    invoke-static {p1}, Lcom/flamfye/pay/Guard;->arm(Landroid/content/Intent;)V\n\n'
-          assert arm_hook in src, "Failed to find Guard.arm hook in MainActivity.smali"
-          src = src.replace(arm_hook, "")
+          arm_pattern = r'[ \t]*invoke-static \{p1\}, Lcom/flamfye/pay/Guard;->arm\(Landroid/content/Intent;\)V\s*'
+          src, arm_count = re.subn(arm_pattern, "\n", src)
+          assert arm_count >= 1, "Failed to find Guard.arm hook in MainActivity.smali"
 
           assert "flamfye" not in src, "Unexpected flamfye reference still present in MainActivity.smali"
 
           with open(main_path, "w", encoding="utf-8") as f:
               f.write(src)
 
-          def replace_method(text, sig, body):
-              pattern = r'(\.method ' + re.escape(sig) + r'\n).*?(\.end method)'
-              updated, count = re.subn(pattern, r'\1' + body + r'\n\2', text, flags=re.S)
-              assert count == 1, f"Expected 1 match for {sig}, got {count}"
-              return updated
-
           # 2. Neutralize com.flamfye.pay.Guard
-          guard_path = os.path.join(dec_dir, "smali_classes3/com/flamfye/pay/Guard.smali")
+          guard_matches = glob.glob(os.path.join(dec_dir, "smali*/com/flamfye/pay/Guard.smali"))
+          assert len(guard_matches) == 1, f"Expected 1 Guard.smali, got {guard_matches}"
+          guard_path = guard_matches[0]
           with open(guard_path, "r", encoding="utf-8") as f:
               g = f.read()
 
@@ -117,7 +119,9 @@ jobs:
               f.write(g)
 
           # 3. Neutralize com.flamfye.pay.PayGateActivity
-          pay_path = os.path.join(dec_dir, "smali_classes3/com/flamfye/pay/PayGateActivity.smali")
+          pay_matches = glob.glob(os.path.join(dec_dir, "smali*/com/flamfye/pay/PayGateActivity.smali"))
+          assert len(pay_matches) == 1, f"Expected 1 PayGateActivity.smali, got {pay_matches}"
+          pay_path = pay_matches[0]
           with open(pay_path, "r", encoding="utf-8") as f:
               p = f.read()
 
@@ -137,6 +141,7 @@ jobs:
           with open(manifest_path, "r", encoding="utf-8") as f:
               m = f.read()
           m = re.sub(r'\s*<activity[^>]*com\.flamfye\.pay\.PayGateActivity[^>]*/>', '', m)
+          m = re.sub(r'\s*<activity[^>]*com\.flamfye\.pay\.PayGateActivity[^>]*>.*?</activity>', '', m, flags=re.S)
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(m)
 
