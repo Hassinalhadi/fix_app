@@ -1,0 +1,181 @@
+name: Fix Foxcam Remove PayGate & Touch Guard
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '*.apk'
+      - '.github/workflows/fix-foxcam.yml'
+
+jobs:
+  patch-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Download Apktool 2.9.3
+        run: |
+          mkdir -p tools
+          curl -sL https://github.com/iBotPeaches/Apktool/releases/download/v2.9.3/apktool_2.9.3.jar -o tools/apktool.jar
+
+      - name: Locate target APK
+        id: find_apk
+        run: |
+          APK_FILE=$(ls -1 *.apk | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "No APK file found in repository root!"
+            exit 1
+          fi
+          echo "apk_file=$APK_FILE" >> "$GITHUB_OUTPUT"
+          echo "Found APK: $APK_FILE"
+
+      - name: Decode APK
+        run: |
+          java -jar tools/apktool.jar d "${{ steps.find_apk.outputs.apk_file }}" -o decoded_apk -f
+
+      - name: Patch Smali & Manifest (Remove PayGateActivity & Guard)
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+
+          dec_dir = "decoded_apk"
+
+          # 1. Clean MainActivity.smali
+          main_path = os.path.join(dec_dir, "smali/com/xiaomi/vlive/MainActivity.smali")
+          with open(main_path, "r", encoding="utf-8") as f:
+              src = f.read()
+
+          # Remove Guard.onTouch interception in dispatchTouchEvent
+          src_new = re.sub(
+              r'(\.method public dispatchTouchEvent\(Landroid/view/MotionEvent;\)Z\n    \.locals \d+\n\n).*?(    invoke-super \{p0, p1\}, Lg/i;->dispatchTouchEvent\(Landroid/view/MotionEvent;\)Z)',
+              r'\1\2',
+              src,
+              flags=re.S,
+          )
+          assert src_new != src, "Failed to patch dispatchTouchEvent in MainActivity.smali"
+          src = src_new
+
+          # Remove Guard.attach & PayGateActivity.schedule in onCreate
+          oncreate_hook = (
+              '    const-string v0, "FOXCAM"\n\n'
+              '    const-string v1, "$35"\n\n'
+              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/Guard;->attach(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
+              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/PayGateActivity;->schedule(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
+          )
+          assert oncreate_hook in src, "Failed to find onCreate hook in MainActivity.smali"
+          src = src.replace(oncreate_hook, "")
+
+          # Remove Guard.attach & PayGateActivity.schedule in onWindowFocusChanged
+          focus_hook = (
+              '    if-eqz p1, :cond_0\n\n'
+              '    const-string v0, "FOXCAM"\n\n'
+              '    const-string v1, "$35"\n\n'
+              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/Guard;->attach(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
+              '    invoke-static {p0, v0, v1}, Lcom/flamfye/pay/PayGateActivity;->schedule(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V\n\n'
+              '    :cond_0\n'
+          )
+          assert focus_hook in src, "Failed to find onWindowFocusChanged hook in MainActivity.smali"
+          src = src.replace(focus_hook, "")
+
+          # Remove Guard.arm in startActivityForResult
+          arm_hook = '    invoke-static {p1}, Lcom/flamfye/pay/Guard;->arm(Landroid/content/Intent;)V\n\n'
+          assert arm_hook in src, "Failed to find Guard.arm hook in MainActivity.smali"
+          src = src.replace(arm_hook, "")
+
+          assert "flamfye" not in src, "Unexpected flamfye reference still present in MainActivity.smali"
+
+          with open(main_path, "w", encoding="utf-8") as f:
+              f.write(src)
+
+          def replace_method(text, sig, body):
+              pattern = r'(\.method ' + re.escape(sig) + r'\n).*?(\.end method)'
+              updated, count = re.subn(pattern, r'\1' + body + r'\n\2', text, flags=re.S)
+              assert count == 1, f"Expected 1 match for {sig}, got {count}"
+              return updated
+
+          # 2. Neutralize com.flamfye.pay.Guard
+          guard_path = os.path.join(dec_dir, "smali_classes3/com/flamfye/pay/Guard.smali")
+          with open(guard_path, "r", encoding="utf-8") as f:
+              g = f.read()
+
+          g = replace_method(g, "public static arm(Landroid/content/Intent;)V", "    .locals 0\n\n    return-void")
+          g = replace_method(g, "public static attach(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V", "    .locals 0\n\n    return-void")
+          g = replace_method(g, "public static onTouch(Landroid/app/Activity;Landroid/view/MotionEvent;)Z", "    .locals 1\n\n    const/4 v0, 0x0\n\n    return v0")
+          g = replace_method(g, "private static open(Landroid/app/Activity;Z)V", "    .locals 0\n\n    return-void")
+
+          with open(guard_path, "w", encoding="utf-8") as f:
+              f.write(g)
+
+          # 3. Neutralize com.flamfye.pay.PayGateActivity
+          pay_path = os.path.join(dec_dir, "smali_classes3/com/flamfye/pay/PayGateActivity.smali")
+          with open(pay_path, "r", encoding="utf-8") as f:
+              p = f.read()
+
+          p = replace_method(p, "public static schedule(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V", "    .locals 0\n\n    return-void")
+          p = replace_method(p, "public static open(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;Z)V", "    .locals 0\n\n    return-void")
+          p = replace_method(
+              p,
+              "protected onCreate(Landroid/os/Bundle;)V",
+              "    .locals 0\n\n    invoke-super {p0, p1}, Landroid/app/Activity;->onCreate(Landroid/os/Bundle;)V\n\n    invoke-virtual {p0}, Landroid/app/Activity;->finish()V\n\n    return-void",
+          )
+
+          with open(pay_path, "w", encoding="utf-8") as f:
+              f.write(p)
+
+          # 4. Remove PayGateActivity from AndroidManifest.xml
+          manifest_path = os.path.join(dec_dir, "AndroidManifest.xml")
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              m = f.read()
+          m = re.sub(r'\s*<activity[^>]*com\.flamfye\.pay\.PayGateActivity[^>]*/>', '', m)
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(m)
+
+          print("All PayGate & Touch Guard patches applied successfully.")
+          EOF
+
+      - name: Rebuild APK
+        run: |
+          mkdir -p out
+          java -jar tools/apktool.jar b decoded_apk -o out/unsigned.apk
+
+      - name: Zipalign and Sign APK
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -p -f 4 out/unsigned.apk out/aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore out/release.jks \
+            -alias foxcam \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=Foxcam, OU=App, O=Xver, L=Unknown, S=Unknown, C=US"
+
+          BASE_NAME="${{ steps.find_apk.outputs.apk_file }}"
+          OUT_NAME="${BASE_NAME%.apk}_fixed.apk"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks out/release.jks \
+            --ks-key-pass pass:android \
+            --ks-pass pass:android \
+            --ks-alias foxcam \
+            --out "out/$OUT_NAME" \
+            out/aligned.apk
+
+          "$BUILD_TOOLS/apksigner" verify "out/$OUT_NAME"
+          echo "Signed APK ready: out/$OUT_NAME"
+
+      - name: Upload Fixed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: foxcam-fixed-apk
+          path: out/*_fixed.apk
